@@ -1,0 +1,2 @@
+*.patch -text -whitespace
+*.bat text eol=crlf

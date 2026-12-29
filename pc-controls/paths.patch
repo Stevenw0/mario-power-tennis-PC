@@ -1,0 +1,22 @@
+diff --git a/recomp/translate/build_file.py b/recomp/translate/build_file.py
+index 0eccb8c..e44b312 100644
+--- a/recomp/translate/build_file.py
++++ b/recomp/translate/build_file.py
+@@ -48,7 +48,7 @@ VULKAN_LINK_FLAGS += f" -l{SHADERC}"
+ PLATFORMS = {
+     "darwin": {"system": "-framework AudioToolbox -framework IOKit -framework CoreFoundation -lobjc", "opengl": "-framework OpenGL", "vulkan": VULKAN_LINK_FLAGS, "default": ["vulkan", "opengl"]},
+     "linux": {"system": "-lasound", "opengl": "-lGL", "vulkan": VULKAN_LINK_FLAGS, "default": ["vulkan"]},
+-    "win32": {"system": "-lws2_32 -lwinmm", "opengl": "-lopengl32", "vulkan": "-lvulkan-1.dll -lshaderc_shared", "default": ["vulkan"]},
++    "win32": {"system": "-lws2_32 -lwinmm -lgdi32", "opengl": "-lopengl32", "vulkan": "-lvulkan-1.dll -lshaderc_shared", "default": ["vulkan"]},
+ }
+ if WINDOWS:
+     COMMON_LINK_FLAGS = "-lglfw3 -lm -lpthread"
+@@ -140,7 +140,7 @@ def main():
+              "rule runtime_cc", f"  command = {CLANG} $cflags -MMD -MF $out.d -c $in -o $out", "  description = $in",
+              "  depfile = $out.d", "  deps = gcc", "",
+              # Data the console carries inside, such as the audio processor's ROM.
+-             "rule embed", f"  command = {python} {embed} $in $out $symbol",
++             "rule embed", f'  command = "{python}" "{embed}" $in $out $symbol',
+              "  description = $in", "",
+              "rule link", f"  command = {CLANG} $in -o $out {link_flags} {CONSOLE_LINK_FLAGS[sys.platform]}", "",
+              "rule link_title", f"  command = {CLANG} $in -o $out {TITLE_LINK_FLAGS[sys.platform]}", ""]

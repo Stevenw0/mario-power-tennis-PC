@@ -1,5 +1,7 @@
 # New Play Control! Mario Power Tennis – native PC version (Windows and Linux)
 
+> **This fork** uses a single [GameCube-style PC controller profile](pc-controls/README.md) on Windows for RMAE01 USA rev0. The base setup described below needs the additional controller build and launcher for this profile.
+
 A native build of **New Play Control! Mario Power Tennis** for Windows and Linux PCs, made by static recompilation:
 the game's PowerPC code is translated to C and compiled for your PC, so there is no emulator
 and no PowerPC interpreter at run time. The Wii's hardware (graphics on Vulkan, sound, disc,

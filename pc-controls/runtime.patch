@@ -1,0 +1,1501 @@
+diff --git a/recomp/runtime/bluetooth.c b/recomp/runtime/bluetooth.c
+index 316977f..c992b04 100644
+--- a/recomp/runtime/bluetooth.c
++++ b/recomp/runtime/bluetooth.c
+@@ -13,6 +13,7 @@
+ #include "ios.h"
+ #include "input.h"
+ #include "remote_link.h"
++#include "wii_attachment.h"
+ #include "wii_remote.h"
+ 
+ _Static_assert(BLUETOOTH_BOARD == PLAYERS, "a remote for each player, then the board");
+@@ -200,6 +201,37 @@ static int is_data_report(const Packet *packet) {
+   return packet->size > HID_BYTE + 1 && packet->bytes[HID_BYTE] == 0xa1 && packet->bytes[HID_BYTE + 1] >= FIRST_DATA_REPORT;
+ }
+ 
++// Trace only the HID bytes copied to the game's read buffer. Attachment bytes
++// are decoded for display with the same tables used to construct the report.
++static void trace_delivered_report(const Packet *packet, uint32_t buffer_bytes) {
++  int device = device_by_handle(packet->bytes[0] | (uint32_t)packet->bytes[1] << 8);
++  if (device < 0 || device >= PLAYERS) return;
++  uint32_t size = packet->size < buffer_bytes ? packet->size : buffer_bytes;
++  if (size <= 9 || size > 31) return;
++  const uint8_t *report = packet->bytes + 9;
++  size -= 9;
++  static uint8_t previous[PLAYERS][22];
++  static uint32_t length[PLAYERS];
++  if (size == length[device] && !memcmp(previous[device], report, size)) return;
++  memcpy(previous[device], report, size);
++  length[device] = size;
++  char hex[45];
++  for (uint32_t i = 0; i < size; i++) snprintf(hex + i * 2, 3, "%02x", report[i]);
++  unsigned ext = 0;
++  switch (report[0]) {
++    case 0x32: case 0x34: ext = 3; break;
++    case 0x35: ext = 6; break;
++    case 0x36: ext = 13; break;
++    case 0x37: ext = 16; break;
++  }
++  uint8_t nunchuk[6];
++  if (ext && size >= ext + sizeof nunchuk && devices[device].source == SOURCE_SIMULATED &&
++      !input_motionplus(device) && attachment_trace_nunchuk(device, report + ext, nunchuk)) {
++    fprintf(stderr, "PADTRACE Wii %d %s %u %u %u\n", device + 1, hex,
++            nunchuk[0], nunchuk[1], (~nunchuk[5]) & 3);
++  } else fprintf(stderr, "PADTRACE Wii %d %s\n", device + 1, hex);
++}
++
+ // Data from the remote to the game.
+ static void send_data(void) {
+   while (waiting_data.count && packet_count) {
+@@ -219,6 +251,8 @@ static void send_data(void) {
+       if (++delivered_count % 200 == 0) fprintf(stderr, "bluetooth: %u data packets delivered, %d reads open\n", delivered_count, waiting_data.count);
+     }
+     ios_complete(request, (int)packets[0].size);
++    if (getenv("WII_RECOMP_PAD_TRACE") && is_data_report(&packets[0]))
++      trace_delivered_report(&packets[0], bytes);
+     memmove(packets, packets + 1, (size_t)--packet_count * sizeof packets[0]);
+   }
+ }
+diff --git a/recomp/runtime/gc_bindings.c b/recomp/runtime/gc_bindings.c
+new file mode 100644
+index 0000000..d219146
+--- /dev/null
++++ b/recomp/runtime/gc_bindings.c
+@@ -0,0 +1,119 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
++#include "gc_bindings.h"
++#include "pad_map.h"
++
++static const uint32_t defaults[GC_BIND_COUNT] = {PAD_B, PAD_A, PAD_ZR, PAD_Y, PAD_R, PAD_ZL};
++static uint32_t bindings[GC_BIND_COUNT];
++static int loaded;
++static const uint32_t available = PAD_A | PAD_B | PAD_X | PAD_Y | PAD_L | PAD_R | PAD_ZL | PAD_ZR;
++
++int gc_bindings_enabled(void) {
++  const char *profile = getenv("WII_RECOMP_PC_CONTROLS");
++  return profile && !strcmp(profile, "gamecube");
++}
++
++const char *gc_button_label(uint32_t button) {
++  switch (button) {
++    case PAD_B: return "A";
++    case PAD_A: return "B";
++    case PAD_Y: return "X";
++    case PAD_X: return "Y";
++    case PAD_L: return "LB";
++    case PAD_R: return "RB";
++    case PAD_ZL: return "LT";
++    case PAD_ZR: return "RT";
++    default: return "";
++  }
++}
++
++static void load(void) {
++  if (loaded) return;
++  loaded = 1;
++  memcpy(bindings, defaults, sizeof bindings);
++  const char *path = getenv("WII_RECOMP_GC_BINDINGS");
++  FILE *file = path && *path ? fopen(path, "r") : NULL;
++  if (!file) return;
++  unsigned value[GC_BIND_COUNT];
++  int count = fscanf(file, "GC1 %u %u %u %u %u %u", &value[0], &value[1],
++                     &value[2], &value[3], &value[4], &value[5]);
++  fclose(file);
++  if (count != GC_BIND_COUNT) return;
++  uint32_t seen = 0;
++  for (int i = 0; i < GC_BIND_COUNT; i++) {
++    if (!gc_button_label(value[i])[0] || (seen & value[i])) return;
++    seen |= value[i];
++  }
++  for (int i = 0; i < GC_BIND_COUNT; i++) bindings[i] = value[i];
++}
++
++uint32_t gc_binding(int command) {
++  load();
++  return bindings[command];
++}
++
++uint32_t gc_translate_buttons(uint32_t buttons) {
++  load();
++  uint32_t translated = buttons & ~available;
++  for (int i = 0; i < GC_BIND_COUNT; i++)
++    if (buttons & bindings[i]) translated |= defaults[i];
++  // Keep the two unassigned positions available even after a binding swap.
++  uint32_t spare = available;
++  for (int i = 0; i < GC_BIND_COUNT; ++i) spare &= ~bindings[i];
++  uint32_t cancel = spare & PAD_X ? PAD_X : spare & (0u - spare);
++  if (buttons & cancel) translated |= PAD_X;
++  if (buttons & (spare ^ cancel)) translated |= PAD_L;
++  return translated;
++}
++
++static int save(const uint32_t next[GC_BIND_COUNT]) {
++  const char *path = getenv("WII_RECOMP_GC_BINDINGS");
++  char temporary[4096];
++  if (!path || !*path) return 0;
++#ifdef _WIN32
++  int length = snprintf(temporary, sizeof temporary, "%s.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
++#else
++  int length = snprintf(temporary, sizeof temporary, "%s.tmp", path);
++#endif
++  if (length < 0 || (size_t)length >= sizeof temporary) return 0;
++  FILE *file = fopen(temporary, "w");
++  if (!file) return 0;
++  int written = fprintf(file, "GC1 %u %u %u %u %u %u\n", next[0], next[1], next[2],
++                        next[3], next[4], next[5]);
++  int closed = fclose(file);
++  int replaced = 0;
++  if (written >= 0 && !closed) {
++#ifdef _WIN32
++    replaced = MoveFileExA(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
++#else
++    replaced = rename(temporary, path) == 0;
++#endif
++  }
++  if (!replaced) {
++    remove(temporary);
++    return 0;
++  }
++  memcpy(bindings, next, sizeof bindings);
++  return 1;
++}
++
++int gc_bindings_change(int command, uint32_t button) {
++  if (command < 0 || command >= GC_BIND_COUNT || !gc_button_label(button)[0]) return 0;
++  load();
++  uint32_t next[GC_BIND_COUNT];
++  memcpy(next, bindings, sizeof next);
++  for (int i = 0; i < GC_BIND_COUNT; i++)
++    if (next[i] == button) next[i] = bindings[command];
++  next[command] = button;
++  return save(next);
++}
++
++int gc_bindings_reset(void) {
++  load();
++  return save(defaults);
++}
+diff --git a/recomp/runtime/gc_bindings.h b/recomp/runtime/gc_bindings.h
+new file mode 100644
+index 0000000..32cc362
+--- /dev/null
++++ b/recomp/runtime/gc_bindings.h
+@@ -0,0 +1,15 @@
++#pragma once
++#include <stdint.h>
++
++enum { GC_BIND_LIFT, GC_BIND_SLICE, GC_BIND_TOSS, GC_BIND_QUICK, GC_BIND_POWER, GC_BIND_BACK, GC_BIND_COUNT };
++
++// Called only on the window thread, including all SDL reads.
++int gc_bindings_enabled(void);
++uint32_t gc_binding(int command);
++const char *gc_button_label(uint32_t button);
++uint32_t gc_translate_buttons(uint32_t buttons);
++int gc_bindings_change(int command, uint32_t button);
++int gc_bindings_reset(void);
++
++int gc_menu_open(void);
++void gc_menu_capture(uint32_t pressed);
+diff --git a/recomp/runtime/gc_menu.c b/recomp/runtime/gc_menu.c
+new file mode 100644
+index 0000000..c757233
+--- /dev/null
++++ b/recomp/runtime/gc_menu.c
+@@ -0,0 +1,216 @@
++#include "gc_bindings.h"
++#include "gc_menu.h"
++
++#ifdef _WIN32
++#define GLFW_INCLUDE_NONE
++#define GLFW_EXPOSE_NATIVE_WIN32
++#include <GLFW/glfw3.h>
++#include <GLFW/glfw3native.h>
++#include <windowsx.h>
++#include <wchar.h>
++
++enum { PANEL_W = 464, PANEL_H = 412, ROW_TOP = 116, ROW_H = 34, RESET_ROW = GC_BIND_COUNT };
++static HWND menu, owner;
++static int selected, listening;
++static const wchar_t *status;
++static const wchar_t *const labels[] = {
++  L"Lift", L"Slice", L"Lancer de balle", L"Lift immédiat", L"Coup spécial · modificateur", L"Retour Wii"
++};
++static const wchar_t *const help =
++  L"Lift → Slice  Lob     ·     Slice → Lift  Amortie\nLift + Slice  À plat     ·     Double appui  Coup puissant";
++
++static void fill(HDC dc, int x, int y, int w, int h, COLORREF color) {
++  RECT rect = {x, y, x + w, y + h};
++  SetDCBrushColor(dc, color);
++  FillRect(dc, &rect, GetStockObject(DC_BRUSH));
++}
++
++static void label(HDC dc, HFONT font, const wchar_t *value, RECT rect, COLORREF color, UINT flags) {
++  SelectObject(dc, font);
++  SetTextColor(dc, color);
++  DrawTextW(dc, value, -1, &rect, flags | DT_NOPREFIX);
++}
++
++static void draw_panel(HDC dc, int width, int height) {
++  int saved = SaveDC(dc);
++  SetMapMode(dc, MM_ANISOTROPIC);
++  SetWindowExtEx(dc, PANEL_W, PANEL_H, NULL);
++  SetViewportExtEx(dc, width, height, NULL);
++  SetBkMode(dc, TRANSPARENT);
++  const COLORREF background = RGB(15, 33, 30), white = RGB(245, 249, 235);
++  const COLORREF muted = RGB(173, 194, 179), lime = RGB(221, 247, 109);
++  HFONT title = CreateFontW(-27, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
++                           0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
++  HFONT regular = CreateFontW(-15, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
++                             0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
++  HFONT small = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
++                           0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
++
++  fill(dc, 0, 0, PANEL_W, PANEL_H, background);
++  fill(dc, 0, 0, PANEL_W, 3, lime);
++  fill(dc, 0, 3, PANEL_W, 82, RGB(27, 65, 51));
++  // Original court markings as the header graphic.
++  COLORREF lines = RGB(66, 122, 91);
++  fill(dc, 353, 18, 83, 2, lines); fill(dc, 353, 64, 83, 2, lines);
++  fill(dc, 353, 18, 2, 48, lines); fill(dc, 434, 18, 2, 48, lines);
++  fill(dc, 393, 18, 2, 48, lines); fill(dc, 373, 41, 43, 2, lines);
++  SelectObject(dc, GetStockObject(DC_BRUSH));
++  SelectObject(dc, GetStockObject(NULL_PEN));
++  SetDCBrushColor(dc, lime);
++  Ellipse(dc, 404, 27, 417, 40);
++
++  label(dc, small, L"MARIO POWER TENNIS  /  PC", (RECT){23, 16, 340, 34}, lime, DT_SINGLELINE);
++  label(dc, title, L"Commandes", (RECT){22, 32, 338, 72}, white, DT_SINGLELINE);
++  label(dc, small, status ? status : L"Choisis une action, puis appuie sur un bouton Xbox.",
++        (RECT){23, 93, 443, 114}, muted, DT_SINGLELINE);
++
++  for (int i = 0; i < GC_BIND_COUNT; i++) {
++    int y = ROW_TOP + i * ROW_H;
++    fill(dc, 20, y, 424, 30, selected == i ? RGB(40, 77, 61) : RGB(23, 48, 41));
++    if (selected == i) fill(dc, 20, y, 3, 30, lime);
++    label(dc, regular, labels[i], (RECT){32, y, 355, y + 30}, white, DT_SINGLELINE | DT_VCENTER);
++    const char *name = gc_button_label(gc_binding(i));
++    wchar_t button[8];
++    swprintf(button, 8, L"%hs", name);
++    int awaiting = selected == i && listening;
++    fill(dc, 361, y + 4, 72, 22, awaiting ? lime : background);
++    label(dc, small, awaiting ? L"…" : button, (RECT){361, y, 433, y + 30},
++          awaiting ? background : lime, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
++  }
++  label(dc, small, help, (RECT){23, 327, 442, 365}, muted, DT_WORDBREAK);
++  fill(dc, 20, 374, 170, 24, selected == RESET_ROW ? RGB(40, 77, 61) : RGB(23, 48, 41));
++  label(dc, small, L"Rétablir les boutons", (RECT){20, 374, 190, 398}, white,
++        DT_SINGLELINE | DT_CENTER | DT_VCENTER);
++  label(dc, small, L"F1 / Échap   Fermer", (RECT){235, 374, 441, 398}, muted,
++        DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
++  RestoreDC(dc, saved);
++  DeleteObject(title); DeleteObject(regular); DeleteObject(small);
++}
++
++static void paint(HWND target) {
++  PAINTSTRUCT ps;
++  HDC dc = BeginPaint(target, &ps);
++  RECT client;
++  GetClientRect(target, &client);
++  draw_panel(dc, client.right, client.bottom);
++  EndPaint(target, &ps);
++}
++
++static void close_menu(void) {
++  if (menu) ShowWindow(menu, SW_HIDE);
++  listening = 0;
++  status = NULL;
++}
++
++static void choose(int row) {
++  selected = row;
++  listening = row != RESET_ROW;
++  if (listening) status = L"Appuie sur A, B, X, Y, LB, RB, LT ou RT.";
++  else status = gc_bindings_reset() ? L"Boutons d’origine rétablis." : L"Échec de l’enregistrement.";
++  InvalidateRect(menu, NULL, FALSE);
++}
++
++static LRESULT CALLBACK menu_proc(HWND target, UINT message, WPARAM w, LPARAM l) {
++  switch (message) {
++    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
++    case WM_ERASEBKGND: return 1;
++    case WM_PAINT: paint(target); return 0;
++    case WM_CLOSE: close_menu(); return 0;
++    case WM_LBUTTONUP: {
++      RECT rect;
++      GetClientRect(target, &rect);
++      if (!rect.right || !rect.bottom) return 0;
++      int x = GET_X_LPARAM(l) * PANEL_W / rect.right;
++      int y = GET_Y_LPARAM(l) * PANEL_H / rect.bottom;
++      if (x >= 20 && x < 444 && y >= ROW_TOP && y < ROW_TOP + GC_BIND_COUNT * ROW_H)
++        choose((y - ROW_TOP) / ROW_H);
++      else if (y >= 374 && y < 398 && x >= 20 && x < 190) choose(RESET_ROW);
++      else if (y >= 374 && y < 398 && x >= 235 && x < 444) close_menu();
++      return 0;
++    }
++    default: return DefWindowProcW(target, message, w, l);
++  }
++}
++
++int gc_menu_open(void) { return menu && IsWindowVisible(menu); }
++
++void gc_menu_update(void) {
++  if (!gc_menu_open()) return;
++  if (GetForegroundWindow() != owner || IsIconic(owner)) {
++    close_menu();
++    return;
++  }
++  RECT area, current;
++  POINT origin = {0, 0};
++  GetClientRect(owner, &area);
++  ClientToScreen(owner, &origin);
++  UINT dpi = GetDpiForWindow(owner);
++  int width = MulDiv(PANEL_W, dpi ? dpi : 96, 96);
++  if (width > area.right * 9 / 10) width = area.right * 9 / 10;
++  int height = width * PANEL_H / PANEL_W;
++  if (height > area.bottom * 9 / 10) {
++    height = area.bottom * 9 / 10;
++    width = height * PANEL_W / PANEL_H;
++  }
++  int x = origin.x + (area.right - width) / 2, y = origin.y + (area.bottom - height) / 2;
++  GetWindowRect(menu, &current);
++  if (width > 0 && height > 0 &&
++      (x != current.left || y != current.top || width != current.right - current.left ||
++       height != current.bottom - current.top)) {
++    SetWindowPos(menu, NULL, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
++    InvalidateRect(menu, NULL, FALSE);
++  }
++}
++
++void gc_menu_toggle(GLFWwindow *window) {
++  if (gc_menu_open()) { close_menu(); return; }
++  owner = glfwGetWin32Window(window);
++  if (!menu) {
++    HINSTANCE module = GetModuleHandleW(NULL);
++    WNDCLASSW cls = {0};
++    cls.lpfnWndProc = menu_proc;
++    cls.hInstance = module;
++    cls.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
++    cls.lpszClassName = L"WiiRecompPcControls";
++    if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
++    menu = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls.lpszClassName, L"Commandes Xbox",
++                          WS_POPUP, 0, 0, PANEL_W, PANEL_H, owner, NULL, module, NULL);
++    if (!menu) return;
++  }
++  ShowWindow(menu, SW_SHOWNOACTIVATE);
++  gc_menu_update();
++  InvalidateRect(menu, NULL, FALSE);
++}
++
++void gc_menu_key(int key) {
++  if (key == GLFW_KEY_ESCAPE || key == GLFW_KEY_F1) close_menu();
++  else if (key == GLFW_KEY_ENTER) choose(selected);
++  else if (key == GLFW_KEY_UP || key == GLFW_KEY_DOWN) {
++    selected = (selected + (key == GLFW_KEY_UP ? GC_BIND_COUNT : 1)) % (GC_BIND_COUNT + 1);
++    listening = 0;
++    status = NULL;
++    InvalidateRect(menu, NULL, FALSE);
++  }
++}
++
++void gc_menu_capture(uint32_t pressed) {
++  if (!listening) return;
++  uint32_t button = 0;
++  for (uint32_t bit = 1; bit <= pressed && bit; bit <<= 1) {
++    if (!(pressed & bit) || !gc_button_label(bit)[0]) continue;
++    if (button) { status = L"Appuie sur un seul bouton."; InvalidateRect(menu, NULL, FALSE); return; }
++    button = bit;
++  }
++  if (!button) return;
++  listening = 0;
++  status = gc_bindings_change(selected, button) ? L"Bouton enregistré." : L"Échec de l’enregistrement.";
++  InvalidateRect(menu, NULL, FALSE);
++}
++
++#else
++int gc_menu_open(void) { return 0; }
++void gc_menu_capture(uint32_t pressed) { (void)pressed; }
++void gc_menu_toggle(struct GLFWwindow *window) { (void)window; }
++void gc_menu_update(void) {}
++void gc_menu_key(int key) { (void)key; }
++#endif
+diff --git a/recomp/runtime/gc_menu.h b/recomp/runtime/gc_menu.h
+new file mode 100644
+index 0000000..a1060b7
+--- /dev/null
++++ b/recomp/runtime/gc_menu.h
+@@ -0,0 +1,6 @@
++#pragma once
++
++struct GLFWwindow;
++void gc_menu_toggle(struct GLFWwindow *window);
++void gc_menu_update(void);
++void gc_menu_key(int key);
+diff --git a/recomp/runtime/gx_texture.c b/recomp/runtime/gx_texture.c
+index ff94d7c..5a7b145 100644
+--- a/recomp/runtime/gx_texture.c
++++ b/recomp/runtime/gx_texture.c
+@@ -4,6 +4,7 @@
+ 
+ #include "cpu.h"
+ #include "gx.h"
++#include "pc_icons.h"
+ #include "memory_watch.h"
+ 
+ enum {
+@@ -242,6 +243,11 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
+   uint64_t identity = hash_texture_bytes((address << 5) | 0x80000000u, source, bytes, memo) ^ ((uint64_t)image << 20) ^ ((uint64_t)address << 40) ^ palette_offset ^ ((uint64_t)levels << 60);
+   // The same image can be drawn with new colors, so the palette is part of what it is.
+   identity ^= gx_palette_identity(image, palette);
++  PcFrame pad = {0};
++  if (format == FORMAT_RGB5A3 && width == 32 && height == 32 && bytes >= 2048) {
++    pad = input_pc_read(0,0);
++    identity ^= (uint64_t)pad.icons << 8 | (unsigned)pad.family;
++  }
+   if (memo && memo->key == identity) return texture;
+   if (memo) memo->key = identity;
+   if (pixel_count * RGBA_BYTES > pixels_size) {
+@@ -249,10 +255,12 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
+     pixels = realloc(pixels, pixels_size);
+   }
+   memset(pixels, 0, pixel_count * RGBA_BYTES);
++  int icon = pad.family && pad.icons ? pc_icon_id(source) : -1;
+   uint8_t *out = pixels;
+   for (uint32_t level = 0; level < levels; level++) {
+     uint32_t level_width = level_size(width, level), level_height = level_size(height, level);
+-    decode(source, format, level_width, level_height, palette_offset, (int)((palette >> 10) & 3), out);
++    if (icon>=0) pc_draw_icon(out, (int)level_width, icon, pad);
++    else decode(source, format, level_width, level_height, palette_offset, (int)((palette >> 10) & 3), out);
+     source += image_bytes(format, level_width, level_height);
+     out += level_width * level_height * RGBA_BYTES;
+   }
+diff --git a/recomp/runtime/input.c b/recomp/runtime/input.c
+index 89363a6..656c5c2 100644
+--- a/recomp/runtime/input.c
++++ b/recomp/runtime/input.c
+@@ -12,12 +12,21 @@
+ #include "input.h"
+ 
+ enum { PRESS_MS = 100, SHAKE_MS = 400, SHAKE_SWING_MS = 50, TICKS_PER_MS = 60750 };
++enum { GC_REQUEST_MS = 80 };
+ static const float SHAKE_G = 2.5f;  // Well past what KPAD counts as a shake.
+ 
+ typedef struct {
+   int connected, attachment_chosen;
+   uint32_t held, pulsed, pad;
+   uint64_t pulse_until, shake_until;
++  uint64_t swing_started, swing_until;
++  float swing_direction[3];
++  PcFrame host;
++  int mode;
++  uint64_t appeal_until, busy_until;
++  uint64_t mode_until;
++  GcShot gc_shot;
++  uint64_t gc_shot_until;
+   float pointer_x, pointer_y, roll;
+   float sticks[4];
+   float accel[3], nunchuk_stick[2], nunchuk_accel[3], gyro[3];
+@@ -49,6 +58,12 @@ void input_connect(int player, int connected) {
+   if (!valid(player)) return;
+   pthread_mutex_lock(&lock);
+   players[player].connected = connected;
++  if (!connected) {
++    players[player].gc_shot = GC_NO_SHOT;
++    players[player].host = (PcFrame){0};
++    players[player].mode_until = 0;
++    players[player].appeal_until = players[player].busy_until = 0;
++  }
+   pthread_mutex_unlock(&lock);
+ }
+ 
+@@ -60,6 +75,103 @@ int input_connected(int player) {
+   return connected;
+ }
+ 
++// Only the title thread consumes edges. Preserve taps between two guest reads.
++void input_pc_publish(int player, PcFrame frame) {
++  if (!valid(player)) return;
++  pthread_mutex_lock(&lock);
++  Player *p = &players[player];
++  if (!p->connected || !frame.family) {
++    p->host = (PcFrame){0};
++    p->gc_shot = GC_NO_SHOT;
++    p->mode_until = 0;
++  } else {
++    frame.gc_down = p->host.gc_down | (frame.gc & ~p->host.gc);
++    frame.down = p->host.down | (frame.buttons & ~p->host.buttons);
++    frame.up = p->host.up | (p->host.buttons & ~frame.buttons);
++    p->host = frame;
++  }
++  pthread_mutex_unlock(&lock);
++}
++
++PcFrame input_pc_read(int player, int consume) {
++  if (!valid(player)) return (PcFrame){0};
++  pthread_mutex_lock(&lock);
++  PcFrame frame = players[player].host;
++  if (consume) players[player].host.gc_down = players[player].host.down = players[player].host.up = 0;
++  pthread_mutex_unlock(&lock);
++  return frame;
++}
++
++void input_pc_appeal(int player, int edge, int busy) {
++  if (!valid(player)) return;
++  pthread_mutex_lock(&lock);
++  Player *p = &players[player];
++  uint64_t now = time_base();
++  if (busy) p->busy_until = now + 200 * TICKS_PER_MS;
++  if (!p->connected || busy || now < p->busy_until || (p->gc_shot && now < p->gc_shot_until))
++    p->appeal_until = 0;
++  else if (edge) p->appeal_until = now + 65 * TICKS_PER_MS;
++  pthread_mutex_unlock(&lock);
++}
++
++int input_pc_take_appeal(int player) {
++  if (!valid(player)) return 0;
++  pthread_mutex_lock(&lock);
++  Player *p = &players[player];
++  uint64_t now = time_base();
++  int busy = now < p->busy_until || (p->gc_shot && now < p->gc_shot_until);
++  int result = busy ? -1 : (p->connected && now < p->appeal_until);
++  p->appeal_until = 0;
++  pthread_mutex_unlock(&lock);
++  return result;
++}
++
++int input_pc_mode(int player) {
++  if (!valid(player)) return PC_MENU;
++  pthread_mutex_lock(&lock);
++  Player *p = &players[player];
++  int mode = time_base() < p->mode_until ? p->mode : PC_MENU;
++  pthread_mutex_unlock(&lock);
++  return mode;
++}
++
++GcShot input_pc_request(int player, int mode, int allowed) {
++  if (!valid(player)) return GC_NO_SHOT;
++  pthread_mutex_lock(&lock);
++  Player *p = &players[player];
++  uint64_t now = time_base();
++  p->mode = mode;
++  p->mode_until = now + 90 * TICKS_PER_MS;
++  if (mode != PC_PLAY || now >= p->gc_shot_until) p->gc_shot = GC_NO_SHOT;
++  GcShot shot = allowed ? p->gc_shot : GC_NO_SHOT;
++  if (shot) p->gc_shot = GC_NO_SHOT;
++  pthread_mutex_unlock(&lock);
++  return shot;
++}
++
++void input_gc_queue_shot(int player, GcShot shot) {
++  if (!valid(player) || shot < GC_NO_SHOT || shot > GC_POWER_DEFENSE) return;
++  pthread_mutex_lock(&lock);
++  Player *p = &players[player];
++  p->gc_shot = p->connected ? shot : GC_NO_SHOT;
++  if (p->gc_shot) {
++    p->gc_shot_until = time_base() + (p->host.family ? 200 : GC_REQUEST_MS) * TICKS_PER_MS;
++    p->swing_until = p->shake_until = 0;
++  }
++  pthread_mutex_unlock(&lock);
++}
++
++GcShot input_gc_take_shot(int player) {
++  if (!valid(player)) return GC_NO_SHOT;
++  pthread_mutex_lock(&lock);
++  Player *p = &players[player];
++  GcShot shot = p->gc_shot;
++  p->gc_shot = GC_NO_SHOT;
++  if (shot && time_base() >= p->gc_shot_until) shot = GC_NO_SHOT;
++  pthread_mutex_unlock(&lock);
++  return shot;
++}
++
+ void input_hold(int player, uint32_t buttons, int down) {
+   if (!valid(player)) return;
+   pthread_mutex_lock(&lock);
+@@ -84,6 +196,14 @@ void input_pointer(int player, float x, float y) {
+   pthread_mutex_unlock(&lock);
+ }
+ 
++void input_pointer_position(int player, float *x, float *y) {
++  if (!valid(player)) return;
++  pthread_mutex_lock(&lock);
++  *x = players[player].pointer_x;
++  *y = players[player].pointer_y;
++  pthread_mutex_unlock(&lock);
++}
++
+ void input_stick(int player, float x, float y) {
+   if (!valid(player)) return;
+   pthread_mutex_lock(&lock);
+@@ -157,6 +277,15 @@ void input_snapshot(int player, PlayerState *out) {
+   }
+   // A shake swings the remote back and forth along its length.
+   if (now < p->shake_until) out->accel[1] += (now / (SHAKE_SWING_MS * TICKS_PER_MS)) % 2 ? SHAKE_G : -SHAKE_G;
++  // A directed stroke, unlike a waggle, has one strong lobe and a longer gentle
++  // braking lobe. Their integrals cancel, without a second full-strength stroke.
++  // Time is relative to the press, so no gesture starts halfway through a cycle.
++  if (now >= p->swing_started && now < p->swing_until) {
++    float ms = (float)(now - p->swing_started) / TICKS_PER_MS;
++    float force = ms < 120 ? 3.8f * sinf((float)M_PI * ms / 120)
++                          : -1.52f * sinf((float)M_PI * (ms - 120) / 300);
++    for (int axis = 0; axis < 3; axis++) out->accel[axis] += force * p->swing_direction[axis];
++  }
+   pthread_mutex_unlock(&lock);
+ }
+ 
+@@ -210,6 +339,38 @@ void input_shake(int player) {
+   if (!valid(player)) return;
+   pthread_mutex_lock(&lock);
+   players[player].shake_until = time_base() + SHAKE_MS * TICKS_PER_MS;
++  players[player].swing_until = 0;
++  pthread_mutex_unlock(&lock);
++}
++
++int input_swing_power(int player, float x, float y, float z, float strength) {
++  float length = sqrtf(x * x + y * y + z * z);
++  if (!valid(player) || !isfinite(length) || length < 0.0001f ||
++      !(strength > 0 && strength <= 1.25f)) return 0;
++  pthread_mutex_lock(&lock);
++  Player *p = &players[player];
++  p->swing_started = time_base();
++  p->swing_until = p->swing_started + 420 * TICKS_PER_MS;
++  p->shake_until = 0;
++  p->swing_direction[0] = x / length * strength;
++  p->swing_direction[1] = y / length * strength;
++  p->swing_direction[2] = z / length * strength;
++  if (getenv("WII_RECOMP_INPUT_STATS"))
++    fprintf(stderr, "input: player %d simulated swing %.3f %.3f %.3f ms=%llu\n", player + 1,
++            p->swing_direction[0], p->swing_direction[1], p->swing_direction[2],
++            (unsigned long long)(p->swing_started / TICKS_PER_MS));
++  pthread_mutex_unlock(&lock);
++  return 1;
++}
++
++int input_swing(int player, float x, float y, float z) {
++  return input_swing_power(player, x, y, z, 1);
++}
++
++void input_cancel_swing(int player) {
++  if (!valid(player)) return;
++  pthread_mutex_lock(&lock);
++  players[player].swing_until = 0;
+   pthread_mutex_unlock(&lock);
+ }
+ 
+@@ -394,6 +555,7 @@ int input_run_command(const char *line) {
+     input_motion(player, (float[3]){-sinf(turn), 0, cosf(turn)}, turn);
+   }
+   else if (!strncmp(line, "shake", 5)) input_shake(player);
++  else if (sscanf(line, "swing %f %f %f", &x, &y, &z) == 3) return input_swing(player, x, y, z);
+   else if (sscanf(line, "nunchuk stick %f %f", &x, &y) == 2) input_nunchuk_stick(player, x, y);
+   else if (sscanf(line, "nunchuk accel %f %f %f", &x, &y, &z) == 3) {
+     input_nunchuk_accel(player, (float[3]){x, y, z});
+diff --git a/recomp/runtime/input.h b/recomp/runtime/input.h
+index 1fce4fb..76c54e2 100644
+--- a/recomp/runtime/input.h
++++ b/recomp/runtime/input.h
+@@ -45,6 +45,7 @@ int input_connected(int player);
+ void input_hold(int player, uint32_t buttons, int down);
+ void input_press(int player, uint32_t buttons);  // Held for a tenth of a second.
+ void input_pointer(int player, float x, float y);
++void input_pointer_position(int player, float *x, float *y);
+ void input_stick(int player, float x, float y);  // The left stick, -1 to 1 with y growing up.
+ void input_snapshot(int player, PlayerState *out);
+ uint32_t input_buttons(int player);
+@@ -59,6 +60,33 @@ void input_nunchuk(int player, float stick_x, float stick_y, const float accel[3
+ void input_nunchuk_stick(int player, float x, float y);
+ void input_nunchuk_accel(int player, const float accel[3]);
+ void input_shake(int player);  // Shakes the remote for a moment, as a swing or a waggle does.
++int input_swing(int player, float x, float y, float z);  // One directional gesture, then a gentle stop; direction is normalized.
++int input_swing_power(int player, float x, float y, float z, float strength);
++void input_cancel_swing(int player);
++
++typedef enum {
++  GC_NO_SHOT, GC_LIFT, GC_SLICE, GC_STRONG_LIFT, GC_STRONG_SLICE,
++  GC_LOB, GC_DROP, GC_FLAT, GC_POWER_ATTACK, GC_POWER_DEFENSE
++} GcShot;
++// One recent request per player, consumed on the title's own input-processing thread.
++typedef struct {
++  uint32_t buttons, down, up;
++  uint16_t gc, gc_down; // Tennis-only buttons. Kept out of menus and KPAD.
++  float x, y;
++  uint32_t icons; // Four physical positions packed by the SDL thread.
++  int family; // 0 absent, 1 standard, 2 PlayStation
++} PcFrame;
++enum { PC_MENU, PC_SERVE, PC_PLAY };
++void input_pc_publish(int player, PcFrame frame);
++PcFrame input_pc_read(int player, int consume);
++int input_pc_mode(int player);
++void input_pc_appeal(int player, int edge, int busy);
++// -1 if a stroke takes priority, 1 for one deliberate click, 0 otherwise.
++int input_pc_take_appeal(int player);
++GcShot input_pc_request(int player, int mode, int allowed);
++void input_gc_queue_shot(int player, GcShot shot);
++GcShot input_gc_take_shot(int player);
++
+ // Plugs an attachment in, or none, as a player does by hand. The remote tells the game.
+ void input_attach(int player, Attachment attachment);
+ void input_attach_motionplus(int player, int attached);
+diff --git a/recomp/runtime/pad_map.c b/recomp/runtime/pad_map.c
+index 39d3477..54ccde1 100644
+--- a/recomp/runtime/pad_map.c
++++ b/recomp/runtime/pad_map.c
+@@ -50,6 +50,15 @@ static const Pair classic[] = {
+   {PAD_PLUS, BUTTON_PLUS}, {PAD_MINUS, BUTTON_MINUS}, {PAD_HOME, BUTTON_HOME},
+   {PAD_UP, BUTTON_UP}, {PAD_DOWN, BUTTON_DOWN}, {PAD_LEFT, BUTTON_LEFT}, {PAD_RIGHT, BUTTON_RIGHT},
+ };
++// A standard PC pad: bottom/east confirm/cancel, triggers and shoulders are
++// motion gestures. Keep the menu buttons out of those gestures, so they don't
++// accidentally hold a Wii button while a normal stroke is being made.
++static const Pair pc_remote[] = {
++  {PAD_B, BUTTON_A}, {PAD_A, BUTTON_B},
++  {PAD_PLUS, BUTTON_PLUS}, {PAD_MINUS, BUTTON_MINUS}, {PAD_HOME, BUTTON_HOME},
++  {PAD_UP, BUTTON_UP}, {PAD_DOWN, BUTTON_DOWN}, {PAD_LEFT, BUTTON_LEFT}, {PAD_RIGHT, BUTTON_RIGHT},
++  {PAD_LEFT_STICK, BUTTON_NUNCHUK_C}, {PAD_RIGHT_STICK, BUTTON_NUNCHUK_Z},
++};
+ static const Pair sideways[] = {
+   {PAD_B, BUTTON_ONE}, {PAD_A, BUTTON_TWO}, {PAD_X, BUTTON_A}, {PAD_Y, BUTTON_B},
+   {PAD_PLUS, BUTTON_PLUS}, {PAD_MINUS, BUTTON_MINUS}, {PAD_HOME, BUTTON_HOME},
+@@ -60,6 +69,7 @@ static const float STICK_AS_PAD = 0.5f;  // How far a stick goes to press a dire
+ 
+ uint32_t pad_wii_buttons(const PadInput *pad, PadLayout layout) {
+   uint32_t buttons = pad->buttons;
++  if (layout == PAD_AS_PC_REMOTE) return mapped(buttons, pc_remote, sizeof pc_remote / sizeof *pc_remote);
+   if (layout == PAD_AS_SIDEWAYS) {  // One stick and few buttons: the stick works the D-pad too.
+     if (pad->left[0] < -STICK_AS_PAD) buttons |= PAD_LEFT;
+     if (pad->left[0] > STICK_AS_PAD) buttons |= PAD_RIGHT;
+@@ -71,6 +81,58 @@ uint32_t pad_wii_buttons(const PadInput *pad, PadLayout layout) {
+   return mapped(buttons, remote, sizeof remote / sizeof *remote);
+ }
+ 
++int pad_pc_swing(const PadInput *pad, uint32_t pressed, int *stick_held, float direction[3]) {
++  float x = pad->right[0], z = pad->right[1], length2 = x * x + z * z;
++  int flick = length2 > 0.65f * 0.65f && !*stick_held;
++  if (length2 < 0.30f * 0.30f) *stick_held = 0;
++  else if (flick) *stick_held = 1;
++  direction[0] = direction[1] = direction[2] = 0;
++  // PAD_X is the top face button; PAD_Y is the west one, by Nintendo position.
++  if (pressed & (PAD_ZL | PAD_Y)) direction[2] = 1;       // Toss / lob.
++  else if (pressed & PAD_X) direction[2] = -1;           // Smash / drop.
++  // Keep the upward diagonal that worked in play for both primary buttons.
++  // The opposite upward diagonal offers a backhand without the failed downstroke.
++  else if (pressed & (PAD_R | PAD_ZR)) { direction[0] = -1; direction[2] = 1; }
++  else if (pressed & PAD_L) { direction[0] = 1; direction[2] = 1; }
++  else if (flick) { direction[0] = x; direction[2] = z; }
++  else return 0;
++  return 1;
++}
++
++GcShot pad_gc_shot(GcCombo *combo, uint32_t buttons, uint32_t pressed, uint64_t now_ms,
++                   unsigned combo_ms) {
++  unsigned chord_ms = combo_ms >= 250 ? 70 : 30;
++  const uint32_t faces = PAD_B | PAD_A;  // Xbox A is south (PAD_B), Xbox B is east (PAD_A).
++  uint32_t edge = pressed & faces;
++  if ((buttons & PAD_R) && edge) {
++    combo->first = 0;
++    return edge & PAD_B ? GC_POWER_ATTACK : GC_POWER_DEFENSE;
++  }
++  if (edge == faces) {
++    combo->first = 0;
++    return GC_FLAT;
++  }
++  if (combo->first) {
++    uint32_t first = combo->first;
++    uint64_t age = now_ms - combo->started_ms;
++    if (edge && age <= combo_ms) {
++      combo->first = 0;
++      if (edge == first) return first == PAD_B ? GC_STRONG_LIFT : GC_STRONG_SLICE;
++      if (age <= chord_ms && (buttons & faces) == faces) return GC_FLAT;
++      return first == PAD_B ? GC_LOB : GC_DROP;
++    }
++    if (age >= combo_ms) {
++      combo->first = edge;
++      combo->started_ms = now_ms;
++      return first == PAD_B ? GC_LIFT : GC_SLICE;
++    }
++  } else if (edge) {
++    combo->first = edge;
++    combo->started_ms = now_ms;
++  }
++  return GC_NO_SHOT;
++}
++
+ void pad_remote_axes(const float pad[3], int sideways_held, float remote[3]) {
+   if (sideways_held) {
+     remote[0] = pad[2];
+diff --git a/recomp/runtime/pad_map.h b/recomp/runtime/pad_map.h
+index 7a731f6..943d136 100644
+--- a/recomp/runtime/pad_map.h
++++ b/recomp/runtime/pad_map.h
+@@ -13,7 +13,7 @@ enum {
+   PAD_RIGHT = 1 << 17,
+ };
+ 
+-typedef enum { PAD_AS_REMOTE, PAD_AS_CLASSIC, PAD_AS_SIDEWAYS } PadLayout;
++typedef enum { PAD_AS_REMOTE, PAD_AS_CLASSIC, PAD_AS_SIDEWAYS, PAD_AS_PC_REMOTE } PadLayout;
+ 
+ // The controller now: its buttons, its sticks (-1 to 1, y growing up) and triggers (0 to 1).
+ typedef struct {
+@@ -25,6 +25,13 @@ uint32_t pad_button_named(const char *name);  // 0 for none or an unknown name.
+ PadLayout pad_layout(Attachment attachment, int sideways);
+ // The Wii Remote's buttons (and the attachment's) for a controller laid out this way.
+ uint32_t pad_wii_buttons(const PadInput *pad, PadLayout layout);
++// Optional PC profile: triggers/shoulders make directed gestures, not Wii buttons.
++int pad_pc_swing(const PadInput *pad, uint32_t pressed, int *stick_held, float direction[3]);
++
++typedef struct { uint64_t started_ms; uint32_t first; } GcCombo;
++enum { GC_COMBO_DEFAULT_MS = 140, GC_COMBO_MIN_MS = 95, GC_COMBO_MAX_MS = 250 };
++GcShot pad_gc_shot(GcCombo *combo, uint32_t buttons, uint32_t pressed, uint64_t now_ms,
++                   unsigned combo_ms);
+ 
+ // A controller's motion, in SDL's axes (x right, y up, z towards its holder), into the
+ // remote's (input.h): x to its right, y towards the screen, z out of its face. Held
+diff --git a/recomp/runtime/pads.c b/recomp/runtime/pads.c
+index ed3e855..824f497 100644
+--- a/recomp/runtime/pads.c
++++ b/recomp/runtime/pads.c
+@@ -11,6 +11,7 @@
+ #include <string.h>
+ 
+ #include "controllers.h"
++#include "gc_bindings.h"
+ #include "input.h"
+ #include "pad_map.h"
+ #include "pads.h"
+@@ -33,6 +34,17 @@ typedef struct {
+   SDL_SensorType motion_accel, motion_gyro;
+   uint64_t last_gyro_ns;
+   uint32_t last_buttons;
++  uint32_t last_physical_buttons;
++  int family, last_mode;
++  uint32_t charging;
++  uint32_t nav;
++  int gc_release_gate;
++  uint64_t trace_buttons;
++  Sint16 trace_axes[SDL_GAMEPAD_AXIS_COUNT];
++  int trace_seen;
++  int swing_stick_held;
++  uint32_t gc_consumed_faces;
++  GcCombo gc_combo;
+   int rumbling;
+   uint8_t lights_shown;
+   uint64_t rumble_sent_ms, battery_ms;
+@@ -42,7 +54,21 @@ typedef struct {
+ static Pad pads[PADS];
+ static int started, pad_count;
+ static uint64_t last_poll_ns, stats_ms;
+-static int stats_on;
++static int stats_on, pc_controls, gc_controls, gc_direct, trace_on;
++static int native_pc, gc_engine;
++static unsigned gc_combo_ms;
++
++static unsigned gc_combo_window(void) {
++  const char *setting = getenv("WII_RECOMP_GC_COMBO_MS");
++  if (!setting || !*setting) return GC_COMBO_DEFAULT_MS;
++  char *end;
++  long value = strtol(setting, &end, 10);
++  if (*end || value < GC_COMBO_MIN_MS || value > GC_COMBO_MAX_MS) {
++    fprintf(stderr, "controllers: invalid combo window; using %u ms\n", GC_COMBO_DEFAULT_MS);
++    return GC_COMBO_DEFAULT_MS;
++  }
++  return (unsigned)value;
++}
+ 
+ // Virtual controllers for the control pipe, made through SDL so tests take the real path.
+ typedef struct {
+@@ -77,6 +103,24 @@ void pads_start(void) {
+   fprintf(stderr, "controllers: SDL %d.%d.%d is reading controllers\n", SDL_VERSIONNUM_MAJOR(version), SDL_VERSIONNUM_MINOR(version),
+           SDL_VERSIONNUM_MICRO(version));
+   stats_on = getenv("WII_RECOMP_INPUT_STATS") != 0;
++  trace_on = getenv("WII_RECOMP_PAD_TRACE") != 0;
++  const char *profile = getenv("WII_RECOMP_PC_CONTROLS");
++  gc_controls = gc_bindings_enabled();
++  const char *direct = getenv("WII_RECOMP_GC_DIRECT");
++  gc_direct = gc_controls && direct && !strcmp(direct, "1");
++  const char *native = getenv("MPT_NATIVE_PAD");
++  native_pc = gc_direct && native && !strcmp(native, "1");
++  const char *engine = getenv("MPT_GC_ENGINE");
++  gc_engine = native_pc && engine && !strcmp(engine, "1");
++  pc_controls = gc_controls || (profile && !strcmp(profile, "1"));
++  if (gc_controls) {
++    gc_combo_ms = gc_combo_window();
++    if (gc_engine) fprintf(stderr, "controllers: SDL to tennis gamepad, engine combination timing\n");
++    else if (native_pc) fprintf(stderr, "controllers: native SDL, directional navigation, combo window %u ms\n", gc_combo_ms);
++    else fprintf(stderr, "controllers: GameCube-style inputs, right stick pointer, hold View for navigation, combo window %u ms\n",
++            gc_combo_ms);
++  }
++  else if (pc_controls) fprintf(stderr, "controllers: PC controls v2: RT/RB same upward diagonal, LB opposite diagonal, LT/west up, north down; bottom confirms\n");
+   started = 1;
+ }
+ 
+@@ -136,6 +180,8 @@ static void pad_added(SDL_JoystickID id) {
+   snprintf(pad->name, sizeof pad->name, "%s", SDL_GetGamepadName(gamepad) ? SDL_GetGamepadName(gamepad) : "a controller");
+   snprintf(pad->serial, sizeof pad->serial, "%s", SDL_GetGamepadSerial(gamepad) ? SDL_GetGamepadSerial(gamepad) : "");
+   SDL_GamepadType type = SDL_GetGamepadType(gamepad);
++  pad->family = (type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 ||
++                 type == SDL_GAMEPAD_TYPE_PS5) ? 2 : 1;
+   pad->single_joycon = type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT;
+   pad_pointer_reset(&pad->pointer);
+   pad->accel[1] = pad->nunchuk_accel[1] = 1;  // Flat and still until it says otherwise.
+@@ -169,6 +215,8 @@ static void pad_removed(SDL_JoystickID id) {
+   if (player < 0) return;
+   // The player's remote lets go of everything, and leaves unless a keyboard or mouse keeps it.
+   input_pad_buttons(player, 0);
++  if (native_pc) input_pc_publish(player, (PcFrame){0});
++  if (gc_direct) input_gc_queue_shot(player, GC_NO_SHOT);
+   if (!(controllers_player(player)->sources & (SOURCE_KEYBOARD | SOURCE_MOUSE))) input_connect(player, 0);
+   fprintf(stderr, "controllers: player %d's %s disconnected\n", player + 1, pad->name);
+ }
+@@ -216,6 +264,39 @@ static float axis(SDL_Gamepad *gamepad, SDL_GamepadAxis which, int flip) {
+   return flip ? -value : value;
+ }
+ 
++static void trace_pad(Pad *pad) {
++  uint64_t held = 0;
++  Sint16 axes[SDL_GAMEPAD_AXIS_COUNT];
++  _Static_assert(SDL_GAMEPAD_BUTTON_COUNT <= 64, "trace button mask size");
++  for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
++    if (SDL_GetGamepadButton(pad->gamepad, i)) held |= UINT64_C(1) << i;
++  for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; i++) axes[i] = SDL_GetGamepadAxis(pad->gamepad, i);
++  int changed = !pad->trace_seen || held != pad->trace_buttons;
++  for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; i++)
++    if (abs(axes[i] - pad->trace_axes[i]) >= 512 ||
++        (i >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER &&
++         (axes[i] > 16383) != (pad->trace_axes[i] > 16383))) changed = 1;
++  if (!changed) return;
++
++  char names[512];
++  size_t used = 0;
++  for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++) {
++    if (!(held & (UINT64_C(1) << i))) continue;
++    const char *name = SDL_GetGamepadStringForButton(i);
++    if (!name) continue;
++    int count = snprintf(names + used, sizeof names - used, "%s%s", used ? "," : "", name);
++    if (count < 0 || (size_t)count >= sizeof names - used) break;
++    used += (size_t)count;
++  }
++  fprintf(stderr, "PADTRACE RAW %d %d %d %d %d %d %d %s\n", pad->player + 1,
++          axes[SDL_GAMEPAD_AXIS_LEFTX], axes[SDL_GAMEPAD_AXIS_LEFTY],
++          axes[SDL_GAMEPAD_AXIS_RIGHTX], axes[SDL_GAMEPAD_AXIS_RIGHTY],
++          axes[SDL_GAMEPAD_AXIS_LEFT_TRIGGER], axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER], used ? names : "-");
++  pad->trace_seen = 1;
++  pad->trace_buttons = held;
++  memcpy(pad->trace_axes, axes, sizeof axes);
++}
++
+ static void show_outputs(Pad *pad, uint64_t now_ms) {
+   PlayerOutputs outputs = input_outputs(pad->player);
+   // SDL lets a rumble run out after its time, so a long one is sent again while it lasts.
+@@ -243,29 +324,232 @@ static void show_outputs(Pad *pad, uint64_t now_ms) {
+   }
+ }
+ 
++static void gc_controls_poll(Pad *pad, PadInput *state, uint32_t pressed, uint64_t now_ms) {
++  const uint32_t faces = PAD_A | PAD_B;
++  pad->gc_consumed_faces &= state->buttons;
++  int navigation = (state->buttons & PAD_MINUS) != 0;
++  state->buttons &= ~PAD_MINUS;
++  GcShot shot = GC_NO_SHOT;
++  if (navigation || (pressed & PAD_PLUS)) {
++    pad->gc_combo = (GcCombo){0};
++    pad->gc_consumed_faces = 0;
++    if (gc_direct) input_gc_queue_shot(pad->player, GC_NO_SHOT);
++    if (pressed & PAD_MINUS) {
++      input_cancel_swing(pad->player);
++      if (stats_on) fprintf(stderr, "input: player %d Xbox navigation held\n", pad->player + 1);
++    }
++  } else if (pressed & PAD_Y) { // Xbox X by position: lift without a combo delay.
++    pad->gc_combo = (GcCombo){0};
++    shot = GC_LIFT;
++  } else {
++    shot = pad_gc_shot(&pad->gc_combo, state->buttons, pressed, now_ms, gc_combo_ms);
++  }
++
++  // Forward the initial press for menus and the serve toss, then release the
++  // face buttons consumed by a stroke so they don't modify the motion.
++  if (shot) pad->gc_consumed_faces |= state->buttons & faces & ~pad->gc_combo.first;
++  state->buttons &= ~pad->gc_consumed_faces;
++  if (state->buttons & PAD_ZR) state->buttons |= PAD_B; // Wii A, dedicated toss.
++  if (state->buttons & PAD_ZL) state->buttons |= PAD_A;
++  if (!shot) return;
++
++  static const struct { const char *name; float x, z, strength; uint32_t button; } shots[] = {
++    [GC_LIFT]          = {"lift",          -1,  1, 1,    0},
++    // At rest the simulated remote reports +1 g on Z. Give the
++    // downstroke more vertical acceleration to overcome that baseline.
++    [GC_SLICE]         = {"slice",         -1, -1.4f, 1.18f, 0},
++    [GC_STRONG_LIFT]   = {"strong lift",   -1,  1, 1.25, 0},
++    [GC_STRONG_SLICE]  = {"strong slice",  -1, -1.4f, 1.25f, 0},
++    [GC_LOB]          = {"lob",            0,  1, 1,    0},
++    [GC_DROP]         = {"drop",           0, -1, 1,    0},
++    [GC_FLAT]         = {"flat/smash",     -1,  0, 1,    0},
++    [GC_POWER_ATTACK] = {"power attack",  -1,  1, 1,    BUTTON_A},
++    [GC_POWER_DEFENSE]= {"power defense", -1,  1, 1,    BUTTON_B},
++  };
++  if (stats_on) fprintf(stderr, "input: player %d GameCube shot %s\n", pad->player + 1, shots[shot].name);
++  if (trace_on) fprintf(stderr, "PADTRACE SHOT %d %s\n", pad->player + 1, shots[shot].name);
++  if (gc_direct) {
++    input_gc_queue_shot(pad->player, shot);
++    return;
++  }
++  if (shots[shot].button) input_press(pad->player, shots[shot].button);
++  input_swing_power(pad->player, shots[shot].x, 0, shots[shot].z, shots[shot].strength);
++}
++
++static void pc_poll(Pad *pad, PadInput state, uint32_t pressed, uint64_t now) {
++  int player = pad->player;
++  int mode = input_pc_mode(player);
++  uint32_t b = state.buttons;
++  input_pc_appeal(player, pressed & PAD_RIGHT_STICK,
++      (b & ~PAD_RIGHT_STICK) || pad->gc_combo.first || pad->charging ||
++      mode == PC_SERVE || fabsf(state.left[0]) > .16f || fabsf(state.left[1]) > .16f);
++  int cancel = (b & (PAD_MINUS | PAD_PLUS | PAD_X)) != 0;
++  if (mode != pad->last_mode || mode != PC_PLAY || cancel) {
++    pad->gc_combo = (GcCombo){0};
++    pad->gc_consumed_faces = 0;
++    input_gc_queue_shot(player, GC_NO_SHOT);
++    pad->charging = 0;
++    pad->last_mode = mode;
++  }
++  PcFrame f = {.family = pad->family, .x = state.left[0], .y = state.left[1]};
++  const uint32_t keys[] = {gc_binding(GC_BIND_LIFT),gc_binding(GC_BIND_SLICE),0,gc_binding(GC_BIND_QUICK)};
++  for (int i=0; i<4; ++i) {
++    uint32_t button = keys[i];
++    if (i == 2) {
++      for (uint32_t key=1; key<=PAD_ZR; key<<=1)
++        if (gc_translate_buttons(key) == PAD_X) { button = key; break; }
++    }
++    f.icons |= button << (8*i);
++  }
++  if (f.x*f.x + f.y*f.y < .16f*.16f) f.x = f.y = 0;
++  uint32_t nav = 0;
++  if (mode == PC_MENU || (b & PAD_MINUS)) {
++    float limit = pad->nav ? .35f : .58f;
++    if (fabsf(f.x) > fabsf(f.y)) {
++      if (fabsf(f.x) > limit) nav = f.x < 0 ? PAD_LEFT : PAD_RIGHT;
++    } else if (fabsf(f.y) > limit) nav = f.y < 0 ? PAD_DOWN : PAD_UP;
++    if (!(b & (PAD_LEFT|PAD_RIGHT|PAD_UP|PAD_DOWN))) b |= nav;
++    if (b & PAD_L) b |= PAD_LEFT;
++    if (b & PAD_R) b |= PAD_RIGHT;
++    if (b & PAD_X) f.buttons |= BUTTON_ONE;
++    if (b & PAD_Y) f.buttons |= BUTTON_TWO;
++    f.x = f.y = 0;
++  } else if (gc_engine) {
++    // TContData uses 0x2000/0x4000 for the two analog shoulder clicks.
++    // Send held state every poll and let inputProcess calculate its own edges.
++    if (!(b & PAD_PLUS)) {
++      if ((b & PAD_B) || (mode == PC_SERVE && (b & PAD_ZR))) f.gc |= 0x100;
++      if (b & PAD_A) f.gc |= 0x200;
++      if (b & PAD_Y) f.gc |= 0x400;
++      if (b & PAD_X) f.gc |= 0x800;
++      if (b & PAD_L) f.gc |= 0x2040;
++      if (b & PAD_R) f.gc |= 0x4020;
++      if (b & PAD_ZL) f.gc |= 0x10;
++    }
++    b &= ~(PAD_A | PAD_B | PAD_ZL | PAD_ZR);
++  } else if (mode == PC_PLAY) {
++    if (!cancel) {
++      // A sustained hold reserves a strong stroke until release. Never auto-fire.
++      uint32_t first = pad->gc_combo.first;
++      if (!pad->charging && (first & b) && !(pressed & (PAD_A|PAD_B|PAD_Y)) &&
++          now - pad->gc_combo.started_ms >= gc_combo_ms) {
++        pad->charging = first;
++        pad->gc_combo = (GcCombo){0};
++        if (trace_on) fprintf(stderr, "PADTRACE CHARGE %d start\n", player+1);
++      }
++      if (pad->charging) {
++        if (!(pad->charging & b)) {
++          GcShot shot = pad->charging == PAD_B ? GC_STRONG_LIFT : GC_STRONG_SLICE;
++          if (trace_on) fprintf(stderr, "PADTRACE SHOT %d %s\n", player+1,
++              shot == GC_STRONG_LIFT ? "strong lift" : "strong slice");
++          input_gc_queue_shot(player, shot);
++          pad->charging = 0;
++        }
++      } else gc_controls_poll(pad, &state, pressed, now);
++    }
++    b &= ~(PAD_A | PAD_B);
++  }
++  pad->nav = nav;
++  if (b & (PAD_B | PAD_ZR)) f.buttons |= BUTTON_A;
++  if (b & (PAD_A | PAD_ZL)) f.buttons |= BUTTON_B;
++  if (b & PAD_PLUS) f.buttons |= BUTTON_PLUS;
++  if ((b & PAD_MINUS) && !(b & (PAD_A|PAD_B))) f.buttons |= BUTTON_MINUS;
++  if (b & PAD_UP) f.buttons |= BUTTON_UP;
++  if (b & PAD_DOWN) f.buttons |= BUTTON_DOWN;
++  if (b & PAD_RIGHT) f.buttons |= BUTTON_RIGHT;
++  if (b & PAD_LEFT) f.buttons |= BUTTON_LEFT;
++  input_pc_publish(player, f);
++}
++
++static void gc_pointer(Pad *pad, const PadInput *state, uint32_t pressed, float seconds, float speed) {
++  float x = state->right[0], y = state->right[1];
++  float length = sqrtf(x * x + y * y);
++  const float deadzone = 0.18f;
++  if (pressed & PAD_RIGHT_STICK) {
++    input_pointer(pad->player, 0, 0);
++  } else if (length > deadzone) {
++    float scaled = (fminf(length, 1) - deadzone) / ((1 - deadzone) * length);
++    float axis[2] = {x * scaled, y * scaled};
++    input_pointer_position(pad->player, &pad->pointer.x, &pad->pointer.y);
++    pad_pointer_stick(&pad->pointer, axis, fminf(seconds, 0.05f), speed);
++    input_pointer(pad->player, pad->pointer.x, pad->pointer.y);
++  }
++}
++
+ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
+   int player = pad->player;
++  if (trace_on) trace_pad(pad);
+   const PlayerSettings *settings = controllers_player(player);
+   Attachment attachment = input_attachment(player);
+   int sideways = pad->single_joycon || settings->sideways;
+   PadLayout layout = pad_layout(attachment, sideways);
++  int pc_remote = pc_controls && layout == PAD_AS_REMOTE;
+   PadInput state = {0};
+   state.buttons = buttons_of(pad->gamepad, state.triggers);
+   state.left[0] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_LEFTX, 0);
+   state.left[1] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_LEFTY, 1);  // SDL's y grows down.
+   state.right[0] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTX, 0);
+   state.right[1] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTY, 1);
++  if (gc_controls) {
++    uint32_t physical = state.buttons;
++    uint32_t new_physical = physical & ~pad->last_physical_buttons;
++    pad->last_physical_buttons = physical;
++    if (gc_menu_open()) {
++      if (player == 0) gc_menu_capture(new_physical);
++      if (native_pc) {
++        input_pc_appeal(player, 0, 1);
++        PcFrame old = input_pc_read(player,0);
++        input_pc_publish(player, (PcFrame){.family = pad->family, .icons=old.icons});
++        input_pc_read(player, 1);
++      }
++      pad->charging = 0;
++      pad->gc_release_gate = 1;
++      pad->gc_combo = (GcCombo){0};
++      if (gc_direct) input_gc_queue_shot(player, GC_NO_SHOT);
++      pad->gc_consumed_faces = pad->last_buttons = 0;
++      input_pad_buttons(player, 0);
++      input_nunchuk_stick(player, 0, 0);
++      return;
++    }
++    if (pad->gc_release_gate) {
++      if (physical) return;
++      pad->gc_release_gate = 0;
++    }
++    state.buttons = gc_translate_buttons(physical);
++  }
+   uint32_t pressed = state.buttons & ~pad->last_buttons;
+   pad->last_buttons = state.buttons;
+-  input_pad_buttons(player, pad_wii_buttons(&state, layout));
++  if (native_pc) {
++    pc_poll(pad, state, pressed, now_ms);
++    input_pad_sampled(player);
++    show_outputs(pad, now_ms);
++    return;
++  }
++  if (pc_remote && gc_controls) {
++    gc_controls_poll(pad, &state, pressed, now_ms);
++    gc_pointer(pad, &state, pressed, seconds, settings->gyro_speed);
++    state.buttons &= ~PAD_RIGHT_STICK; // Recenter only in this profile.
++  }
++  input_pad_buttons(player, pad_wii_buttons(&state, pc_remote ? PAD_AS_PC_REMOTE : layout));
+   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
+   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
+-  if (layout == PAD_AS_REMOTE && (pressed & PAD_R)) input_shake(player);  // R, unused upright, waggles the remote.
++  if (pc_remote && !gc_controls) {
++    float direction[3];
++    if (pad_pc_swing(&state, pressed, &pad->swing_stick_held, direction)) {
++      if (stats_on) {
++        const char *source = pressed & PAD_ZL ? "LT/L2" : pressed & PAD_Y ? "west face" :
++          pressed & PAD_X ? "north face" : pressed & PAD_R ? "RB/R1" :
++          pressed & PAD_ZR ? "RT/R2" : pressed & PAD_L ? "LB/L1" : "right stick";
++        fprintf(stderr, "input: player %d PC swing source %s\n", player + 1, source);
++      }
++      input_swing(player, direction[0], direction[1], direction[2]);
++    }
++  } else if (!pc_remote && layout == PAD_AS_REMOTE && (pressed & PAD_R)) input_shake(player);
+   uint32_t recenter = pad_button_named(settings->recenter);
+   if (recenter && (pressed & recenter)) pad_pointer_centre(&pad->pointer);
+-  if ((settings->pointer & POINTER_STICK) && layout == PAD_AS_REMOTE) pad_pointer_stick(&pad->pointer, state.right, seconds, settings->gyro_speed);
+-  if (settings->pointer & (POINTER_GYRO | POINTER_STICK)) input_pointer(player, pad->pointer.x, pad->pointer.y);
+-  if (pad->has_gyro || SDL_GamepadHasSensor(pad->gamepad, pad->motion_accel)) {
++  if (!pc_remote && (settings->pointer & POINTER_STICK) && layout == PAD_AS_REMOTE) pad_pointer_stick(&pad->pointer, state.right, seconds, settings->gyro_speed);
++  if (!pc_remote && (settings->pointer & (POINTER_GYRO | POINTER_STICK))) input_pointer(player, pad->pointer.x, pad->pointer.y);
++  if (!pc_remote && (pad->has_gyro || SDL_GamepadHasSensor(pad->gamepad, pad->motion_accel))) {
+     float remote[3], nunchuk[3], turn[3], turn_remote[3];
+     pad_remote_axes(pad->accel, sideways, remote);
+     input_motion(player, remote, pad_roll(&pad->pointer, sideways));
+diff --git a/recomp/runtime/pc_hints.h b/recomp/runtime/pc_hints.h
+new file mode 100644
+index 0000000..8403a78
+--- /dev/null
++++ b/recomp/runtime/pc_hints.h
+@@ -0,0 +1,95 @@
++// Owned, non-activating hint strip independent of the F1 window and graphics API.
++#pragma once
++#define GLFW_EXPOSE_NATIVE_WIN32
++#include <GLFW/glfw3native.h>
++#include <wchar.h>
++#include "pad_map.h"
++
++static wchar_t pc_text[256];
++static const wchar_t *pc_name(int family, uint32_t key) {
++  switch (key) {
++    case PAD_B: return family == 2 ? L"Croix" : L"A";
++    case PAD_A: return family == 2 ? L"Rond" : L"B";
++    case PAD_Y: return family == 2 ? L"Carré" : L"X";
++    case PAD_X: return family == 2 ? L"Triangle" : L"Y";
++    case PAD_L: return family == 2 ? L"L1" : L"LB";
++    case PAD_R: return family == 2 ? L"R1" : L"RB";
++    case PAD_ZL: return family == 2 ? L"L2" : L"LT";
++    case PAD_ZR: return family == 2 ? L"R2" : L"RT";
++    default: return L"?";
++  }
++}
++
++static LRESULT CALLBACK pc_hint_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
++  if (msg == WM_NCHITTEST) return HTTRANSPARENT;
++  if (msg != WM_PAINT) return DefWindowProcW(hwnd, msg, w, l);
++  PAINTSTRUCT paint;
++  HDC dc = BeginPaint(hwnd, &paint);
++  RECT box;
++  GetClientRect(hwnd, &box);
++  HBRUSH bg = CreateSolidBrush(RGB(9,45,38));
++  FillRect(dc, &box, bg);
++  DeleteObject(bg);
++  SetBkMode(dc, TRANSPARENT);
++  SetTextColor(dc, RGB(228,255,124));
++  HFONT font = CreateFontW(-(box.right > 595 ? 17 : (int)box.right / 35),0,0,0,600,0,0,0,DEFAULT_CHARSET,
++      0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
++  HGDIOBJ old = SelectObject(dc, font);
++  DrawTextW(dc, pc_text, -1, &box, DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
++  SelectObject(dc, old);
++  DeleteObject(font);
++  EndPaint(hwnd, &paint);
++  return 0;
++}
++
++static void pc_hints(GLFWwindow *game) {
++  static HWND bar;
++  static double next;
++  static int enabled = -1;
++  if (enabled < 0) {
++    const char *flag = getenv("MPT_NATIVE_PAD");
++    enabled = flag && flag[0] == '1' && !getenv("MPT_HIDE_HINTS");
++  }
++  if (!enabled || glfwGetTime() < next) return;
++  next = glfwGetTime() + .06;
++  HWND parent = glfwGetWin32Window(game);
++  int family = input_pc_read(0,0).family;
++  if (!family || gc_menu_open() || IsIconic(parent) || GetForegroundWindow() != parent) {
++    if (bar) ShowWindow(bar, SW_HIDE);
++    return;
++  }
++  if (!bar) {
++    WNDCLASSW cls = {.lpfnWndProc = pc_hint_proc, .hInstance = GetModuleHandleW(NULL),
++                     .lpszClassName = L"MPTPadHints"};
++    RegisterClassW(&cls);
++    bar = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
++        cls.lpszClassName,L"",WS_POPUP,0,0,0,0,parent,NULL,cls.hInstance,NULL);
++    if (!bar) return;
++    SetLayeredWindowAttributes(bar,0,230,LWA_ALPHA);
++  }
++  int mode = input_pc_mode(0);
++  const wchar_t *a = pc_name(family, gc_binding(GC_BIND_LIFT));
++  const wchar_t *b = pc_name(family, gc_binding(GC_BIND_SLICE));
++  wchar_t line[256];
++  if (mode == PC_MENU)
++    swprintf(line,256,L"Stick / croix directionnelle     ·     %ls  Valider     ·     %ls  Retour",a,b);
++  else if (mode == PC_SERVE)
++    swprintf(line,256,L"SERVICE     ·     %ls / %ls / %ls  Lancer la balle",a,b,pc_name(family,gc_binding(GC_BIND_TOSS)));
++  else if (getenv("MPT_GC_ENGINE"))
++    swprintf(line,256,L"%ls  Lift    ·    %ls  Slice    ·    %ls  Annuler    ·    %ls  Spécial",
++             a,b,pc_name(family,PAD_L),pc_name(family,gc_binding(GC_BIND_POWER)));
++  else
++    swprintf(line,256,L"%ls  Lift    ·    %ls  Slice    ·    %ls  Lift rapide    ·    %ls  Spécial",
++             a,b,pc_name(family,gc_binding(GC_BIND_QUICK)),pc_name(family,gc_binding(GC_BIND_POWER)));
++  if (wcscmp(line,pc_text)) {
++    wcscpy(pc_text,line);
++    InvalidateRect(bar,NULL,FALSE);
++  }
++  RECT area;
++  GetClientRect(parent,&area);
++  POINT pos = {0,0};
++  ClientToScreen(parent,&pos);
++  int width = area.right > 628 ? 620 : (int)area.right - 8;
++  if (width > 0) SetWindowPos(bar, HWND_TOP,pos.x+(area.right-width)/2,pos.y+area.bottom-35,
++                        width,31,SWP_NOACTIVATE|SWP_SHOWWINDOW);
++}
+diff --git a/recomp/runtime/pc_icons.h b/recomp/runtime/pc_icons.h
+new file mode 100644
+index 0000000..4d60a67
+--- /dev/null
++++ b/recomp/runtime/pc_icons.h
+@@ -0,0 +1,58 @@
++// Replacements for the seven controller symbols in the US system atlas.
++// The same raw signatures occur in the English, French and Spanish atlases.
++#pragma once
++#include "pad_map.h"
++static int pc_icon_id(const uint8_t *src) {
++  static const uint32_t signatures[] = {0x71d042a4,0xf18c55ce,0x990bbfe3,
++    0x9802d55a,0x09f36256,0xbb268b9e,0xc8b2216b};
++  uint32_t hash = 2166136261u;
++  for (int i=0; i<2048; ++i) hash = (hash ^ src[i]) * 16777619u;
++  for (int i=0; i<7; ++i) if (hash == signatures[i]) return i;
++  return -1;
++}
++
++static int pc_glyph(unsigned key, int ps, int x, int y) {
++  int a = abs(x), b = abs(y);
++  if (key == PAD_PLUS) return a <= 7 && (b<=1 || (b>=4 && b<=6));
++  if (key == PAD_MINUS)
++    return (abs(x+2)<=5 && abs(y+2)<=4 && (abs(x+2)>=4 || abs(y+2)>=3)) ||
++           (abs(x-2)<=5 && abs(y-2)<=4 && (abs(x-2)>=4 || abs(y-2)>=3));
++  if (key == PAD_UP) return (a<=2 && b<=9) || (b<=2 && a<=9);
++  if (ps) {
++    if (key==PAD_B) return abs(a-b)<=2 && a<=7 && b<=7;
++    if (key==PAD_A) return a*a+b*b>=36 && a*a+b*b<=72;
++    if (key==PAD_Y) return a<=8 && b<=8 && (a>=6 || b>=6);
++    if (key==PAD_X) return y>=-9 && y<=7 && (abs(2*a-y-9)<=3 || (y>=5 && a<=8));
++  }
++  static const uint8_t letters[][7] = {
++    {14,17,17,31,17,17,17}, {30,17,17,30,17,17,30},
++    {17,17,10,4,10,17,17}, {17,17,10,4,4,4,4},
++    {16,16,16,16,16,16,31}, {30,17,17,30,20,18,17},
++    {31,4,4,4,4,4,4}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31}
++  };
++  int glyph = key==PAD_B ? 0 : key==PAD_A ? 1 : key==PAD_Y ? 2 : 3;
++  int sx=3;
++  if (key>=PAD_L) {
++    sx=2;
++    glyph = x<0 ? ((key==PAD_L || key==PAD_ZL) ? 4 : 5)
++                : (ps ? (key>=PAD_ZL ? 8 : 7) : (key>=PAD_ZL ? 6 : 1));
++    x += x<0 ? 6 : -6;
++  }
++  int sy=sx;
++  x += 5*sx/2;
++  y += 7*sy/2;
++  return x>=0 && y>=0 && x<5*sx && y<7*sy && (letters[glyph][y/sy] & (16>>(x/sx)));
++}
++
++static void pc_draw_icon(uint8_t *out, int size, int id, PcFrame pad) {
++  unsigned key = id<4 ? (pad.icons>>(8*id))&255u : id==4 ? PAD_MINUS : id==5 ? PAD_PLUS : PAD_UP;
++  int ps = pad.family==2;
++  uint32_t accent = key==PAD_B ? (ps?0x77bbff:0x8bef74) : key==PAD_A ? 0xff807b :
++                    key==PAD_Y ? (ps?0xff9ee4:0x75caff) : key==PAD_X ? (ps?0x73efd1:0xffdc64) : 0xe6f4f0;
++  for (int j=0;j<size;++j) for (int i=0;i<size;++i) {
++    int x=(2*i+1)*16/size-16, y=(2*j+1)*16/size-16;
++    int radius = x*x+y*y;
++    uint32_t rgb = radius>183 ? 0xf4fff9 : pc_glyph(key,ps,x,y) ? accent : 0x102b32;
++    *out++=rgb>>16; *out++=rgb>>8; *out++=rgb; *out++=radius>246 ? 0 : 255;
++  }
++}
+diff --git a/recomp/runtime/wii_attachment.c b/recomp/runtime/wii_attachment.c
+index 271dd8e..f025dc0 100644
+--- a/recomp/runtime/wii_attachment.c
++++ b/recomp/runtime/wii_attachment.c
+@@ -148,3 +148,15 @@ void attachment_fill(int device, const PlayerState *player, uint8_t *out, uint32
+   for (uint32_t i = 0; i < bytes; i++) out[i] = i < CLASSIC_BYTES ? state[i] : 0xff;
+   encrypt_if_on(start(device), out, bytes, 0);
+ }
++
++int attachment_trace_nunchuk(int device, const uint8_t *wire, uint8_t decoded[6]) {
++  if (device < 0 || device >= PLAYERS) return 0;
++  Port *a = start(device);
++  if (a->kind != ATTACHMENT_NUNCHUK) return 0;
++  memcpy(decoded, wire, NUNCHUK_BYTES);
++  if (a->registers[ENABLE] == ENABLE_ENCRYPTED && a->keyed) {
++    for (int i = 0; i < NUNCHUK_BYTES; i++)
++      decoded[i] = (uint8_t)((decoded[i] ^ a->key_exclusive[i]) + a->key_add[i]);
++  }
++  return 1;
++}
+diff --git a/recomp/runtime/wii_attachment.h b/recomp/runtime/wii_attachment.h
+index 55da560..5b7eb4f 100644
+--- a/recomp/runtime/wii_attachment.h
++++ b/recomp/runtime/wii_attachment.h
+@@ -8,6 +8,7 @@ void attachment_read(int device, uint32_t address, uint8_t *out, uint32_t bytes)
+ void attachment_write(int device, uint32_t address, const uint8_t *data, uint32_t bytes);
+ // Its current state from the player's controls, as a data report carries it.
+ void attachment_fill(int device, const PlayerState *player, uint8_t *out, uint32_t bytes);
++int attachment_trace_nunchuk(int device, const uint8_t *wire, uint8_t decoded[6]);
+ // Its six bytes of state, never encrypted, as a MotionPlus reads them to pass through.
+ void attachment_plain_state(int device, const PlayerState *player, uint8_t out[6]);
+ 
+diff --git a/recomp/runtime/window.c b/recomp/runtime/window.c
+index 905ece0..8fb119a 100644
+--- a/recomp/runtime/window.c
++++ b/recomp/runtime/window.c
+@@ -18,6 +18,8 @@
+ #include "console.h"
+ #include "controllers.h"
+ #include "gx_backend.h"
++#include "gc_bindings.h"
++#include "gc_menu.h"
+ #include "hardware.h"
+ #include "pads.h"
+ #include "input.h"
+@@ -26,6 +28,9 @@
+ enum { WINDOW_HEIGHT = 720, POWER_OFF_SECONDS = 5 };
+ 
+ static GLFWwindow *window;
++#ifdef _WIN32
++#include "pc_hints.h"
++#endif
+ static int frame_width, frame_height;
+ 
+ // What each keyboard control presses on the keyboard's player's remote. C and Z work the
+@@ -79,6 +84,13 @@ static void set_fullscreen(int on) {
+ static void on_key(GLFWwindow *from, int key, int scancode, int action, int mods) {
+   (void)from; (void)scancode; (void)mods;
+   if (action == GLFW_REPEAT) return;
++#ifdef _WIN32
++  if (action == GLFW_PRESS && gc_menu_open()) { gc_menu_key(key); return; }
++  if (action == GLFW_PRESS && key == GLFW_KEY_F1 && gc_bindings_enabled()) {
++    gc_menu_toggle(window);
++    return;
++  }
++#endif
+   if (action == GLFW_PRESS && (key == GLFW_KEY_F11 || (key == GLFW_KEY_ENTER && (mods & GLFW_MOD_ALT)))) {
+     set_fullscreen(!fullscreen);
+     return;
+@@ -119,7 +131,7 @@ static void on_key(GLFWwindow *from, int key, int scancode, int action, int mods
+ static int scripted(void) { return getenv("WII_RECOMP_CONTROL") != 0; }
+ 
+ static void on_mouse_move(GLFWwindow *from, double x, double y) {
+-  if (scripted()) return;
++  if (scripted() || gc_menu_open()) return;
+   int width, height;
+   glfwGetWindowSize(from, &width, &height);
+   int player = controllers_mouse_player();
+@@ -130,7 +142,7 @@ static void on_mouse_move(GLFWwindow *from, double x, double y) {
+ 
+ static void on_mouse_button(GLFWwindow *from, int button, int action, int mods) {
+   (void)from; (void)mods;
+-  if (scripted()) return;
++  if (scripted() || (gc_menu_open() && action == GLFW_PRESS)) return;
+   int player = controllers_mouse_player();
+   if (player >= 0 && button == GLFW_MOUSE_BUTTON_LEFT) input_hold(player, BUTTON_A, action == GLFW_PRESS);
+   if (player >= 0 && button == GLFW_MOUSE_BUTTON_RIGHT) input_hold(player, BUTTON_B, action == GLFW_PRESS);
+@@ -211,7 +223,16 @@ void window_run(void) {
+   signal(SIGINT, on_stop_signal);
+   while (!glfwWindowShouldClose(window) && !stop_signal) {
+     glfwWaitEventsTimeout(pads_wait_seconds());
++    gc_menu_update();
+     pads_poll();
++#ifdef _WIN32
++    pc_hints(window);
++    static double exit_at;
++    uint32_t chord = BUTTON_MINUS | BUTTON_PLUS;
++    if ((input_pc_read(0,0).buttons & chord) != chord) exit_at = 0;
++    else if (!exit_at) exit_at = glfwGetTime() + 2.0;
++    else if (glfwGetTime() >= exit_at) glfwSetWindowShouldClose(window, GLFW_TRUE);
++#endif
+   }
+   if (stop_signal) fprintf(stderr, "console: asked to stop (signal %d)\n", (int)stop_signal);
+   else fprintf(stderr, "console: the window was asked to close\n");  // By the window system: its close button, or a program closing it.
